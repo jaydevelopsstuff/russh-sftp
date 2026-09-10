@@ -17,7 +17,7 @@ use tokio::{
 
 use super::{error::Error, runtime, Handler};
 use crate::{
-    client::{run, Config},
+    client::{run_controlled, Config, Transport},
     de,
     extensions::{
         self, ExpandPathExtension, FsyncExtension, HardlinkExtension, LimitsExtension, Statvfs,
@@ -170,6 +170,7 @@ impl From<LimitsExtension> for Limits {
 /// the packet is stored as Err.
 pub struct RawSftpSession {
     tx: mpsc::UnboundedSender<Bytes>,
+    transport: Transport,
     requests: Arc<SharedRequests>,
     next_req_id: AtomicU32,
     handles: AtomicU64,
@@ -215,8 +216,10 @@ impl RawSftpSession {
             requests: req_map.clone(),
         };
 
+        let (tx, transport) = run_controlled(stream, inner);
         Self {
-            tx: run(stream, inner),
+            tx,
+            transport,
             requests: req_map,
             next_req_id: AtomicU32::new(1),
             handles: AtomicU64::new(0),
@@ -241,7 +244,7 @@ impl RawSftpSession {
     }
 
     fn send_bytes(&self, id: Option<u32>, bytes: Bytes) -> SftpResult<Request> {
-        if self.tx.is_closed() {
+        if self.transport.is_closed() || self.tx.is_closed() {
             return Err(Error::UnexpectedBehavior("session closed".into()));
         }
 
@@ -262,6 +265,12 @@ impl RawSftpSession {
             completed: false,
         };
         self.requests.insert(id, tx);
+        // Reader teardown clears the map. A concurrent sender must not insert
+        // a waiter after that clear and then leave it waiting for its timeout.
+        if self.transport.is_closed() {
+            self.requests.remove(&id);
+            return Err(Error::UnexpectedBehavior("session closed".into()));
+        }
         self.tx.send(bytes)?;
 
         Ok(request)
@@ -277,11 +286,19 @@ impl RawSftpSession {
 
     /// Closes the inner channel stream. Called by [`Drop`]
     pub fn close_session(&self) -> SftpResult<()> {
-        if self.tx.is_closed() {
+        if self.transport.is_closed() || self.tx.is_closed() {
             return Ok(());
         }
 
         Ok(self.tx.send(Bytes::new())?)
+    }
+
+    /// Terminally stop both local I/O pumps, discarding queued output. Does
+    /// not wait for server replies or an orderly stream shutdown. Repeated
+    /// calls wait for the same teardown. The owner of an underlying shared
+    /// transport remains responsible for any queues outside this session.
+    pub async fn force_close(&self) {
+        self.transport.force_close().await;
     }
 
     pub async fn init(&self) -> SftpResult<Version> {

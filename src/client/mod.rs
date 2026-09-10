@@ -83,61 +83,107 @@ where
 
 /// Run processing stream as SFTP client. Is a simple handler of incoming
 /// and outgoing packets. Can be used for non-standard implementations
-pub fn run<S, H>(stream: S, mut handler: H) -> mpsc::UnboundedSender<Bytes>
+pub fn run<S, H>(stream: S, handler: H) -> mpsc::UnboundedSender<Bytes>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    H: Handler + Send + 'static,
+{
+    run_controlled(stream, handler).0
+}
+
+/// Local pump lifetime, separate from an orderly close queued on the wire.
+#[derive(Clone)]
+pub(crate) struct Transport {
+    stop: CancellationToken,
+    read_done: CancellationToken,
+    write_done: CancellationToken,
+}
+
+impl Transport {
+    fn new() -> Self {
+        Self {
+            stop: CancellationToken::new(),
+            read_done: CancellationToken::new(),
+            write_done: CancellationToken::new(),
+        }
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.stop.is_cancelled()
+    }
+
+    pub(crate) async fn force_close(&self) {
+        self.stop.cancel();
+        self.read_done.cancelled().await;
+        self.write_done.cancelled().await;
+    }
+}
+
+fn run_controlled<S, H>(stream: S, mut handler: H) -> (mpsc::UnboundedSender<Bytes>, Transport)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     H: Handler + Send + 'static,
 {
     let (tx, mut rx) = mpsc::unbounded_channel::<Bytes>();
     let (mut rd, mut wr) = io::split(stream);
-
-    let rc = CancellationToken::new();
-    let wc = rc.clone();
-    {
-        runtime::spawn(async move {
+    let transport = Transport::new();
+    let reader = transport.clone();
+    runtime::spawn(async move {
+        // Drop the actual I/O owners before announcing completion. Guards also
+        // wake the other half and waiters if a handler panics.
+        let _done = reader.read_done.drop_guard();
+        let _stop = reader.stop.clone().drop_guard();
+        async move {
             loop {
                 select! {
+                    biased;
+                    _ = reader.stop.cancelled() => break,
                     result = process_handler(&mut rd, &mut handler) => {
-                        match result {
-                            Err(Error::UnexpectedEof) => break,
-                            Err(err) => {
-                                warn!("{}", err);
-                                break;
-                            },
-                            Ok(_) => (),
+                        if let Err(error) = result {
+                            debug!("SFTP reader ended: {}", error);
+                            break;
                         }
-                    },
-                    _ = rc.cancelled() => break,
+                    }
                 }
             }
-
-            rc.cancel();
-            debug!("read half of sftp stream ended");
-        });
-    }
-
-    runtime::spawn(async move {
-        loop {
-            select! {
-                data = rx.recv() => {
-                    let Some(data) = data else { break; };
-                    if data.is_empty() {
-                        let _ = wr.shutdown().await;
-                        break;
-                    }
-
-                    if let Err(error) = wr.write_all(&data[..]).await {
-                        warn!("{}", error);
-                        break;
-                    }
-                },
-                _ = wc.cancelled() => break,
-            }
+            reader.stop.cancel();
         }
-
-        wc.cancel();
-        debug!("write half of sftp stream ended");
+        .await;
     });
-
-    tx
+    let writer = transport.clone();
+    runtime::spawn(async move {
+        let _done = writer.write_done.drop_guard();
+        let _stop = writer.stop.clone().drop_guard();
+        async move {
+            loop {
+                let data = select! {
+                    biased;
+                    _ = writer.stop.cancelled() => break,
+                    data = rx.recv() => match data {
+                        Some(data) => data,
+                        None => break,
+                    },
+                };
+                // Cancellation must cover the write/shutdown await itself,
+                // including a peer that stopped reading or acknowledging.
+                let result = select! {
+                    biased;
+                    _ = writer.stop.cancelled() => break,
+                    result = async {
+                        if data.is_empty() {
+                            wr.shutdown().await
+                        } else {
+                            wr.write_all(&data).await
+                        }
+                    } => result,
+                };
+                if data.is_empty() || result.is_err() {
+                    break;
+                }
+            }
+            writer.stop.cancel();
+        }
+        .await;
+    });
+    (tx, transport)
 }
