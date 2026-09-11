@@ -48,9 +48,7 @@ impl Future for Request {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if let Poll::Ready(result) = Pin::new(&mut self.response).poll(cx) {
             self.completed = true;
-            return Poll::Ready(
-                result.unwrap_or_else(|_| Err(Error::UnexpectedBehavior("sender dropped".into()))),
-            );
+            return Poll::Ready(result.unwrap_or(Err(Error::Closed)));
         }
 
         let _ = ready!(self.timeout.as_mut().poll(cx));
@@ -245,7 +243,7 @@ impl RawSftpSession {
 
     fn send_bytes(&self, id: Option<u32>, bytes: Bytes) -> SftpResult<Request> {
         if self.transport.is_closed() || self.tx.is_closed() {
-            return Err(Error::UnexpectedBehavior("session closed".into()));
+            return Err(Error::Closed);
         }
 
         if let Some(max_len) = self.limits.packet_len {
@@ -269,9 +267,9 @@ impl RawSftpSession {
         // a waiter after that clear and then leave it waiting for its timeout.
         if self.transport.is_closed() {
             self.requests.remove(&id);
-            return Err(Error::UnexpectedBehavior("session closed".into()));
+            return Err(Error::Closed);
         }
-        self.tx.send(bytes)?;
+        self.tx.send(bytes).map_err(|_| Error::Closed)?;
 
         Ok(request)
     }
@@ -290,7 +288,22 @@ impl RawSftpSession {
             return Ok(());
         }
 
-        Ok(self.tx.send(Bytes::new())?)
+        self.tx.send(Bytes::new()).map_err(|_| Error::Closed)
+    }
+
+    /// Whether the session has closed admission after EOF, an I/O failure or
+    /// local shutdown. A closed session cannot be reopened. This does not prove
+    /// that outstanding remote mutations or local cleanup have settled.
+    pub fn is_closed(&self) -> bool {
+        self.transport.is_closed() || self.tx.is_closed()
+    }
+
+    /// Wait for local session closure without sending a request or initiating
+    /// shutdown. Resolves immediately if already closed. Multiple observers
+    /// and cancellation of an observer are supported; neither affects I/O.
+    /// Use `force_close` separately when owned teardown must be awaited.
+    pub async fn closed(&self) {
+        self.transport.closed().await;
     }
 
     /// Terminally stop both local I/O pumps, discarding queued output. Does

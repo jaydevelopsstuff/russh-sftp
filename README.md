@@ -45,3 +45,16 @@ Median throughput over six runs against OpenSSH in Docker (tmpfs), using the sam
 ## Some words
 
 Thanks to [@Eugeny](https://github.com/Eugeny) (author of the [Russh](https://github.com/warp-tech/russh)) for his prompt help and finalization of Russh API
+
+### Observing client session closure
+
+`RawSftpSession::is_closed()` reports closed admission, and `closed().await`
+observes it without sending requests or initiating shutdown. Multiple observers,
+late subscribers and cancellation of an observer are supported. Pending and new
+requests report the typed `client::error::Error::Closed` on local session closure
+(`io::ErrorKind::NotConnected` when converted to an I/O error).
+
+Closure is not proof that a remote mutation did not execute or that local cleanup
+finished. Await the operation owners, and use `force_close().await` separately
+when owned local teardown is required. These observers add no timeout, probe,
+reconnect, background task, or per-payload bookkeeping.

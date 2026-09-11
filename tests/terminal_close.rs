@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use russh_sftp::{
-    client::RawSftpSession,
+    client::{error::Error, RawSftpSession},
     protocol::{Attrs, FileAttributes, Packet, Version},
 };
 use std::{sync::Arc, time::Duration};
@@ -55,9 +55,9 @@ async fn eof_wakes_outstanding_requests_and_closes_admission() {
     drop(peer);
     tokio::time::timeout(Duration::from_secs(2), async {
         for request in requests {
-            assert!(request.await.unwrap().is_err());
+            assert!(matches!(request.await.unwrap(), Err(Error::Closed)));
         }
-        assert!(session.lstat("new").await.is_err());
+        assert!(matches!(session.lstat("new").await, Err(Error::Closed)));
         session.force_close().await;
     })
     .await
@@ -82,9 +82,9 @@ async fn force_interrupts_blocked_output_and_discards_the_queue() {
     tokio::time::timeout(Duration::from_secs(2), async {
         tokio::join!(session.force_close(), session.force_close());
         for request in requests {
-            assert!(request.await.unwrap().is_err());
+            assert!(matches!(request.await.unwrap(), Err(Error::Closed)));
         }
-        assert!(session.lstat("new").await.is_err());
+        assert!(matches!(session.lstat("new").await, Err(Error::Closed)));
         session.force_close().await;
         let mut delivered = Vec::new();
         peer.read_to_end(&mut delivered).await.unwrap();
@@ -140,4 +140,35 @@ async fn a_late_reply_for_a_dropped_request_does_not_kill_the_session() {
         .unwrap()
         .unwrap();
     session.force_close().await;
+}
+
+#[tokio::test]
+async fn idle_close_observation_is_passive_and_survives_cancelled_observers() {
+    for orderly in [false, true] {
+        let (session, peer) = connected().await;
+        assert!(!session.is_closed());
+        let mut canceled = Box::pin(session.closed());
+        assert!(futures::poll!(canceled.as_mut()).is_pending());
+        drop(canceled);
+        let mut first = Box::pin(session.closed());
+        let mut second = Box::pin(session.closed());
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        if orderly {
+            session.close_session().unwrap();
+        } else {
+            drop(peer);
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(first, second);
+            assert!(session.is_closed());
+            session.closed().await; // A late observer cannot miss closure.
+            assert!(matches!(session.lstat("new").await, Err(Error::Closed)));
+            session.force_close().await;
+        })
+        .await
+        .unwrap();
+    }
+    let io: std::io::Error = Error::Closed.into();
+    assert_eq!(io.kind(), std::io::ErrorKind::NotConnected);
 }

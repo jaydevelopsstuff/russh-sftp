@@ -8,6 +8,10 @@ use crate::{error, protocol::Status};
 /// Enum for client errors
 #[derive(Debug, Clone, Error)]
 pub enum Error {
+    /// The local session can no longer accept requests. Remote mutation
+    /// outcomes may still be unknown.
+    #[error("session closed")]
+    Closed,
     /// Contains an error status packet
     #[error("{}: {}", .0.status_code, .0.error_message)]
     Status(Status),
@@ -65,6 +69,7 @@ impl From<Error> for io::Error {
     fn from(error: Error) -> Self {
         let kind = match error {
             Error::Timeout => io::ErrorKind::TimedOut,
+            Error::Closed => io::ErrorKind::NotConnected,
             _ => io::ErrorKind::Other,
         };
         Self::new(kind, error)

@@ -112,6 +112,10 @@ impl Transport {
         self.stop.is_cancelled()
     }
 
+    pub(crate) async fn closed(&self) {
+        self.stop.cancelled().await;
+    }
+
     pub(crate) async fn force_close(&self) {
         self.stop.cancel();
         self.read_done.cancelled().await;
