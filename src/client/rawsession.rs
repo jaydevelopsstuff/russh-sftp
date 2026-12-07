@@ -34,12 +34,69 @@ use crate::{
 pub type SftpResult<T> = Result<T, Error>;
 type SharedRequests = HashMap<Option<u32>, oneshot::Sender<SftpResult<Packet>>>;
 
+/// How many slices a timeout is checked in. A request fails once this many
+/// slices in a row pass without the session hearing anything, so it's
+/// detected between one timeout and a tenth more after the last packet.
+const QUIET_SLICES: u32 = 10;
+
+/// Packets received on a session, of any kind and for any request: what
+/// proves the server is still answering.
+type Heard = Arc<AtomicU64>;
+
 pub(crate) struct Request {
     id: Option<u32>,
     requests: Arc<SharedRequests>,
     response: oneshot::Receiver<SftpResult<Packet>>,
-    timeout: Pin<Box<dyn Future<Output = SftpResult<()>> + Send + Sync>>,
+    quiet: Quiet,
     completed: bool,
+}
+
+/// Whether a request's session has gone quiet for a whole timeout.
+///
+/// Not the request's own age: replies come back in order, so on a slow link a
+/// request behind a deep queue waits as long as the queue takes to drain while
+/// the server answers steadily. Only a session that hears nothing at all for
+/// the timeout has stopped answering. Counting packets rather than reading a
+/// clock keeps this the same on every runtime.
+struct Quiet {
+    heard: Heard,
+    /// The count when last checked
+    seen: u64,
+    /// Slices in a row that heard nothing
+    slices: u32,
+    slice: Duration,
+    timer: Pin<Box<dyn Future<Output = ()> + Send + Sync>>,
+}
+
+impl Quiet {
+    fn new(heard: Heard, timeout: Duration) -> Self {
+        let slice = timeout / QUIET_SLICES;
+        Self {
+            seen: heard.load(Ordering::Relaxed),
+            heard,
+            slices: 0,
+            slice,
+            timer: Box::pin(runtime::sleep(slice)),
+        }
+    }
+
+    /// Ready once the session has heard nothing for the whole timeout.
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        loop {
+            ready!(self.timer.as_mut().poll(cx));
+            let heard = self.heard.load(Ordering::Relaxed);
+            if heard == self.seen {
+                self.slices += 1;
+            } else {
+                self.seen = heard;
+                self.slices = 0;
+            }
+            if self.slices >= QUIET_SLICES {
+                return Poll::Ready(());
+            }
+            self.timer = Box::pin(runtime::sleep(self.slice));
+        }
+    }
 }
 
 impl Future for Request {
@@ -51,7 +108,7 @@ impl Future for Request {
             return Poll::Ready(result.unwrap_or(Err(Error::Closed)));
         }
 
-        let _ = ready!(self.timeout.as_mut().poll(cx));
+        ready!(self.quiet.poll(cx));
         self.requests.remove(&self.id);
         self.completed = true;
         Poll::Ready(Err(Error::Timeout))
@@ -69,10 +126,14 @@ impl Drop for Request {
 pub(crate) struct SessionInner {
     version: Option<u32>,
     requests: Arc<SharedRequests>,
+    heard: Heard,
 }
 
 impl SessionInner {
     pub fn reply(&mut self, id: Option<u32>, packet: Packet) -> SftpResult<()> {
+        // Any packet, even one for a request already given up on, shows the
+        // server is answering
+        self.heard.fetch_add(1, Ordering::Relaxed);
         if let Some((_, sender)) = self.requests.remove(&id) {
             let validate = if id.is_some() && self.version.is_none() {
                 Err(Error::UnexpectedPacket)
@@ -170,6 +231,7 @@ pub struct RawSftpSession {
     tx: mpsc::UnboundedSender<Bytes>,
     transport: Transport,
     requests: Arc<SharedRequests>,
+    heard: Heard,
     next_req_id: AtomicU32,
     handles: AtomicU64,
     timeout: AtomicU64,
@@ -209,9 +271,11 @@ impl RawSftpSession {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let req_map = Arc::new(HashMap::new());
+        let heard = Heard::default();
         let inner = SessionInner {
             version: None,
             requests: req_map.clone(),
+            heard: heard.clone(),
         };
 
         let (tx, transport) = run_controlled(stream, inner);
@@ -219,6 +283,7 @@ impl RawSftpSession {
             tx,
             transport,
             requests: req_map,
+            heard,
             next_req_id: AtomicU32::new(1),
             handles: AtomicU64::new(0),
             timeout: AtomicU64::new(cfg.request_timeout_secs),
@@ -226,8 +291,11 @@ impl RawSftpSession {
         }
     }
 
-    /// Set the maximum response time in seconds.
-    /// Default: 10 seconds
+    /// Sets how long, in seconds, the session may go without hearing anything
+    /// from the server before its waiting requests fail with
+    /// [`Error::Timeout`]. Any packet counts, so a request waiting behind a
+    /// deep queue that keeps being answered never times out, however long it
+    /// waits. Default: 10 seconds
     pub fn set_timeout(&self, secs: u64) {
         self.timeout.store(secs, Ordering::Relaxed);
     }
@@ -254,12 +322,11 @@ impl RawSftpSession {
 
         let (tx, rx) = oneshot::channel();
         let timeout = Duration::from_secs(self.timeout.load(Ordering::Relaxed));
-        let timeout = runtime::timeout(timeout, std::future::pending());
         let request = Request {
             id,
             requests: self.requests.clone(),
             response: rx,
-            timeout: Box::pin(timeout),
+            quiet: Quiet::new(self.heard.clone(), timeout),
             completed: false,
         };
         self.requests.insert(id, tx);

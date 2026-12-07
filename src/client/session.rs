@@ -83,8 +83,8 @@ impl SftpSession {
         })
     }
 
-    /// Set the maximum response time in seconds.
-    /// Default: 10 seconds
+    /// Sets how long, in seconds, the session may go without hearing anything
+    /// from the server before its waiting requests time out. Default: 10 seconds
     pub fn set_timeout(&self, secs: u64) {
         self.session.set_timeout(secs);
     }

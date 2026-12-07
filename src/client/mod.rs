@@ -38,7 +38,8 @@ pub struct Config {
     pub max_concurrent_writes: usize,
     /// Preferred maximum size of a framed write packet. Default: 32 KiB.
     pub max_write_packet_len: u32,
-    /// Timeout in seconds for each request. Default: 10.
+    /// Seconds a session may go without hearing anything from the server
+    /// before its waiting requests time out. Default: 10.
     pub request_timeout_secs: u64,
 }
 

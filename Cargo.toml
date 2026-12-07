@@ -35,6 +35,8 @@ wasm-bindgen-futures = "0.4.78"
 gloo-timers = { version = "0.4.0", features = ["futures"] }
 
 [dev-dependencies]
+# Paused time, so the timeout tests wait minutes in no real time
+tokio = { version = "1", features = ["test-util", "macros", "rt"] }
 russh = "0.63.2"
 env_logger = "0.11.11"
 anyhow = "1.0.104"

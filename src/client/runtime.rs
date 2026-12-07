@@ -8,7 +8,6 @@ use std::{
     time::Duration,
 };
 
-use super::error::Error;
 
 #[derive(Debug)]
 pub struct JoinError;
@@ -64,20 +63,9 @@ where
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn timeout<F: Future>(
-    duration: Duration,
-    future: F,
-) -> impl Future<Output = Result<F::Output, Error>> {
-    // Queued requests may only be polled after earlier replies have arrived.
-    let deadline = tokio::time::Instant::now().checked_add(duration);
-    async move {
-        match deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline, future)
-                .await
-                .map_err(|_| Error::Timeout),
-            None => Ok(future.await),
-        }
-    }
+pub fn sleep(duration: Duration) -> impl Future<Output = ()> + Send + Sync {
+    // A duration past the clock's range sleeps "forever", as tokio documents
+    tokio::time::sleep(duration)
 }
 
 // wasm32-unknown-unknown is single-threaded, so Send is trivially safe
@@ -99,19 +87,7 @@ impl<F: Future> Future for SendWrapper<F> {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn timeout<F: Future>(
-    duration: Duration,
-    future: F,
-) -> impl Future<Output = Result<F::Output, Error>> {
-    let timer = SendWrapper(gloo_timers::future::TimeoutFuture::new(
-        duration.as_millis() as u32,
-    ));
-    async move {
-        tokio::pin!(future);
-        tokio::pin!(timer);
-        tokio::select! {
-            v = &mut future => Ok(v),
-            _ = &mut timer => Err(Error::Timeout),
-        }
-    }
+pub fn sleep(duration: Duration) -> impl Future<Output = ()> + Send + Sync {
+    let millis = u32::try_from(duration.as_millis()).unwrap_or(u32::MAX);
+    SendWrapper(gloo_timers::future::TimeoutFuture::new(millis))
 }
